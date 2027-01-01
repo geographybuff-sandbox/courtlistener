@@ -9,6 +9,10 @@ from django.db.models import Count, Q
 from django.utils.encoding import force_bytes
 from juriscraper.OpinionSite import OpinionSite
 
+from cl.citations.parenthetical_utils import (
+    get_clusters_described_by,
+    regroup_parentheticals,
+)
 from cl.lib.command_utils import VerboseCommand, logger
 from cl.lib.crypto import sha1
 from cl.scrapers.exceptions import MergingError
@@ -82,6 +86,7 @@ def delete_duplicate_opinion(
         )
 
     cluster_to_delete = opinion_to_delete.cluster
+    described_cluster_ids = get_clusters_described_by(opinion_to_delete)
 
     # delete opinion
     opinion_to_delete.delete()
@@ -101,6 +106,10 @@ def delete_duplicate_opinion(
     if not is_same_docket:
         docket_to_delete.delete()
         stats["deleted docket"] += 1
+
+    # The summaries written by the deleted opinion are gone. Without this, the
+    # groups they were in would still count them
+    regroup_parentheticals(described_cluster_ids)
 
     if opinion_needs_update:
         logger.info("Updating opinion %s", opinion_to_keep.id)

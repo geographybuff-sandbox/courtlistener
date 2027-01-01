@@ -35,6 +35,7 @@ from cl.audio.dispatch import dispatch_process_audio_file
 from cl.audio.factories import AudioWithParentsFactory
 from cl.audio.models import Audio
 from cl.citations.models import UnmatchedCitation
+from cl.citations.parenthetical_utils import create_parenthetical_groups
 from cl.corpus_importer.tasks import (
     merge_scotus_docket as real_merge_scotus_docket,
 )
@@ -103,6 +104,7 @@ from cl.search.factories import (
     OpinionClusterWithParentsFactory,
     OpinionFactory,
     OpinionsCitedWithParentsFactory,
+    OpinionWithParentsFactory,
     ParentheticalFactory,
     SCOTUSAttachmentDataFactory,
     ScotusDocketDataFactory,
@@ -2255,6 +2257,80 @@ class DeleteVersionRelatedObjectsTest(TestCase):
 
         cited_cluster.refresh_from_db()
         self.assertEqual(cited_cluster.citation_count, 0)
+
+
+class RegroupSummariesTest(TestCase):
+    """Are the summaries of an opinion grouped again after we delete an opinion that wrote one of them?
+
+    Each group stores its size, and the page for the summaries shows it: "Show
+    all 3 summaries like this".
+    """
+
+    summary = "holding that the injury must arise out of the employment"
+
+    described: Opinion
+
+    def create_describing_opinions(
+        self, deleted_score: float
+    ) -> tuple[Opinion, Opinion]:
+        """Create three opinions in one docket that describe `self.described` in the same words, and group their summaries.
+
+        Args:
+            deleted_score: The score of the summary that the test deletes. The
+                summary with the highest score represents the group, and
+                deleting that one deletes the group too.
+
+        Returns:
+            The opinion to keep and the opinion to delete
+        """
+        docket = DocketFactory.create()
+        opinions = []
+        for score in (0.5, 0.4, deleted_score):
+            opinion = OpinionFactory.create(
+                cluster=OpinionClusterFactory.create(docket=docket)
+            )
+            ParentheticalFactory.create(
+                describing_opinion=opinion,
+                described_opinion=self.described,
+                text=self.summary,
+                score=score,
+            )
+            opinions.append(opinion)
+
+        create_parenthetical_groups(self.described.cluster)
+        self.assertEqual(self.described.parenthetical_groups.get().size, 3)
+        return opinions[0], opinions[2]
+
+    def assert_regrouped(self) -> None:
+        """Check that one group has the two summaries that are left."""
+        group = self.described.parenthetical_groups.get()
+        self.assertEqual(group.size, 2)
+        self.assertEqual(group.parentheticals.count(), 2)
+
+    def test_regroup_after_deleting_version_objects(self) -> None:
+        """Do we regroup when an opinion becomes a version of another?"""
+        for deleted_score in (0.1, 0.9):
+            with self.subTest(deleted_score=deleted_score):
+                self.described = OpinionWithParentsFactory.create()
+                _, version = self.create_describing_opinions(deleted_score)
+                delete_version_related_objects(version)
+                self.assert_regrouped()
+
+    def test_regroup_after_deleting_duplicate(self) -> None:
+        """Do we regroup when a duplicate is deleted?"""
+        for deleted_score in (0.1, 0.9):
+            with self.subTest(deleted_score=deleted_score):
+                self.described = OpinionWithParentsFactory.create()
+                keep, duplicate = self.create_describing_opinions(
+                    deleted_score
+                )
+                delete_duplicates.delete_duplicate_opinion(
+                    keep,
+                    duplicate,
+                    strict_merging=False,
+                    stats=defaultdict(int),
+                )
+                self.assert_regrouped()
 
 
 class UpdateReferencingObjectsNotesTest(TestCase):

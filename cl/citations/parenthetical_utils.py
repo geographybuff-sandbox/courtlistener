@@ -8,7 +8,7 @@ from django.db.models.signals import post_delete, post_save
 lazy from django.db.models import QuerySet
 
 from cl.citations.group_parentheticals import compute_parenthetical_groups
-from cl.search.models import OpinionCluster, ParentheticalGroup
+from cl.search.models import Opinion, OpinionCluster, ParentheticalGroup
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +55,36 @@ def create_parenthetical_groups(cluster: OpinionCluster) -> None:
         )
         group_to_create.save()
         group_to_create.parentheticals.set(cg.parentheticals)
+
+
+def get_clusters_described_by(opinion: Opinion) -> list[int]:
+    """Find the clusters whose parentheticals were written by an opinion.
+
+    Call this before deleting the opinion or its parentheticals, and give the
+    result to `regroup_parentheticals` after that. Otherwise, the groups of
+    those clusters keep counting the deleted parentheticals.
+
+    Args:
+        opinion: The opinion that describes other opinions
+
+    Returns:
+        The IDs of the described clusters
+    """
+    return list(
+        opinion.authored_parentheticals.order_by()
+        .values_list("described_opinion__cluster_id", flat=True)
+        .distinct()
+    )
+
+
+def regroup_parentheticals(cluster_ids: list[int]) -> None:
+    """Recompute the parenthetical groups of the clusters that still exist.
+
+    Args:
+        cluster_ids: The IDs of the clusters, some of which may be deleted
+    """
+    for cluster in OpinionCluster.objects.filter(id__in=cluster_ids):
+        create_parenthetical_groups(cluster)
 
 
 def disconnect_parenthetical_group_signals() -> None:

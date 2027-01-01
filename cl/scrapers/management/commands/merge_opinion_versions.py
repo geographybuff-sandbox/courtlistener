@@ -12,7 +12,10 @@ from eyecite import clean_text
 
 from cl.alerts.models import DocketAlert
 from cl.audio.models import Audio
-from cl.citations.parenthetical_utils import create_parenthetical_groups
+from cl.citations.parenthetical_utils import (
+    get_clusters_described_by,
+    regroup_parentheticals,
+)
 from cl.favorites.models import DocketTag
 from cl.favorites.utils import repoint_notes
 from cl.lib.command_utils import VerboseCommand, logger
@@ -666,23 +669,12 @@ def delete_version_related_objects(version: Opinion) -> None:
         Q(citing_opinion_id=version.id) | Q(cited_opinion_id=version.id)
     ).delete()
 
-    described_by_version = Parenthetical.objects.filter(
-        describing_opinion_id=version.id
-    )
-    if described_by_version.exists():
-        # recompute parenthetical groups for clusters described by the version
-        ids = described_by_version.only(
-            "describing_opinion__cluster_id"
-        ).values_list("describing_opinion__cluster_id", flat=True)
-        Parenthetical.objects.filter(
-            Q(described_opinion_id=version.id)
-            | Q(describing_opinion_id=version.id)
-        ).delete()
-        for cluster in OpinionCluster.objects.filter(id__in=ids):
-            create_parenthetical_groups(cluster)
-
-    else:
-        Parenthetical.objects.filter(described_opinion_id=version.id).delete()
+    described_cluster_ids = get_clusters_described_by(version)
+    Parenthetical.objects.filter(
+        Q(described_opinion_id=version.id)
+        | Q(describing_opinion_id=version.id)
+    ).delete()
+    regroup_parentheticals(described_cluster_ids)
 
     version.unmatched_citations.all().delete()
     version.citing_documents.all().delete()
