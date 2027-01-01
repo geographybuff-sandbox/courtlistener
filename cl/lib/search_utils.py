@@ -347,12 +347,17 @@ def store_search_query(request: HttpRequest, search_results: dict) -> None:
     search_query.query_time_ms = search_results["results_details"][0]
     # do_es_search returns 1 as query time if the micro cache was hit
     search_query.hit_cache = search_query.query_time_ms == 1
+    search_query.timed_out = search_results["timed_out"]
 
     search_query.save()
 
 
 def store_search_api_query(
-    request: HttpRequest, failed: bool, query_time: int | None, engine: int
+    request: HttpRequest,
+    failed: bool,
+    query_time: int | None,
+    engine: int,
+    timed_out: bool | None,
 ) -> None:
     """Store the search query from the Search API.
 
@@ -362,6 +367,8 @@ def store_search_api_query(
         query_time: The time taken to execute the query in milliseconds or
             None if not applicable.
         engine: The search engine used to execute the query.
+        timed_out: Whether ES stopped any part of the query at its time limit,
+            or None if it failed.
     """
     if is_bot(request):
         return
@@ -393,6 +400,7 @@ def store_search_api_query(
         failed=failed,
         query_time_ms=query_time,
         hit_cache=False,
+        timed_out=timed_out,
         source=SearchQuery.API,
         engine=engine,
         query_mode=SearchQuery.SEMANTIC
@@ -549,7 +557,7 @@ def fetch_and_paginate_results(
     child_docs_count_query: Search | None,
     rows_per_page: int = settings.SEARCH_PAGE_SIZE,
     cache_key: str | None = None,
-) -> tuple[Page | list, int, bool, int | None, int | None]:
+) -> tuple[Page | list, int, bool, int | None, int | None, bool | None]:
     """Fetch and paginate elasticsearch results.
 
     Args:
@@ -561,9 +569,11 @@ def fetch_and_paginate_results(
         cache_key: The cache key to use.
 
     Returns:
-        A five-tuple: the paginated results, the ES query time, whether
-        there was an error, the total number of hits for the main document, and
-        the total number of hits for the child document.
+        A six-tuple: the paginated results, the ES query time, whether
+        there was an error, the total number of hits for the main document,
+        the total number of hits for the child document, and whether ES
+        stopped any of the queries at its time limit (None if there was an
+        error or the results came from the cache).
     """
     search_type = clean_params["type"]
     page = int(clean_params["page"])
@@ -595,7 +605,7 @@ def fetch_and_paginate_results(
 
             results = get_results_from_paginator(paginator, page)
             enrich_search_results(results, search_type, clean_params)
-            return results, 0, False, None, None
+            return results, 0, False, None, None, None
 
     # Check micro-cache for all other search requests.
     key_prefix = get_micro_cache_key("search_results_cache:")
@@ -633,7 +643,7 @@ def fetch_and_paginate_results(
         # Enrich results
         enrich_search_results(results, search_type, clean_params)
 
-        return results, 1, False, main_total, child_total
+        return results, 1, False, main_total, child_total, None
 
     # Check pagination depth
     query_string = clean_params.get("q", "")
@@ -646,11 +656,17 @@ def fetch_and_paginate_results(
     check_pagination_depth(page, max_pagination_depth)
 
     # Fetch results from ES
-    hits, query_time, error, main_total, child_total = fetch_es_results(
-        clean_params, search_query, child_docs_count_query, page, rows_per_page
+    hits, query_time, error, main_total, child_total, timed_out = (
+        fetch_es_results(
+            clean_params,
+            search_query,
+            child_docs_count_query,
+            page,
+            rows_per_page,
+        )
     )
     if error:
-        return [], query_time, error, main_total, child_total
+        return [], query_time, error, main_total, child_total, timed_out
 
     # Create paginator from ES hits
     paginator = ESPaginator(main_total, hits, rows_per_page)
@@ -680,7 +696,7 @@ def fetch_and_paginate_results(
             settings.SEARCH_RESULTS_MICRO_CACHE,
         )
 
-    return results, query_time, error, main_total, child_total
+    return results, query_time, error, main_total, child_total, timed_out
 
 
 def remove_missing_citations(
@@ -718,6 +734,7 @@ class ESSearchResult(TypedDict):
     search_summary_str: str
     search_summary_dict: dict
     error: bool
+    timed_out: bool | None
     courts: dict[str, list]
     court_count_human: str
     court_count: str
@@ -779,6 +796,7 @@ def do_es_search(
     facet_fields = []
     missing_citations_str: list[str] = []
     error = True
+    timed_out: bool | None = None
 
     search_form = SearchForm(
         get_params,
@@ -856,6 +874,7 @@ def do_es_search(
                 error,
                 total_query_results,
                 total_child_results,
+                timed_out,
             ) = fetch_and_paginate_results(
                 cleaned_params,
                 s,
@@ -932,6 +951,7 @@ def do_es_search(
         "search_summary_str": search_summary_str,
         "search_summary_dict": search_summary_dict,
         "error": error,
+        "timed_out": timed_out,
         "courts": courts_dict,
         "court_count_human": court_count_human,
         "court_count": court_count,

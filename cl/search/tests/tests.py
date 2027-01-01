@@ -4,6 +4,7 @@ import re
 from http import HTTPStatus
 from unittest import mock
 from urllib.parse import parse_qs, quote_plus
+from uuid import uuid4
 
 import pytz
 import time_machine
@@ -20,7 +21,7 @@ from django.http import QueryDict
 from django.test import AsyncClient, Client, RequestFactory, override_settings
 from django.urls import reverse
 from django.utils.timezone import now
-from elasticsearch.dsl import Q
+from elasticsearch.dsl import MultiSearch, Q, Search
 from factory import RelatedFactory
 from lxml import html
 from selenium.common.exceptions import (
@@ -2264,6 +2265,87 @@ class SaveSearchQueryTest(TestCase):
             SearchQuery.ELASTICSEARCH,
             f"Saved wrong `engine` value, expected {SearchQuery.ELASTICSEARCH}",
         )
+
+
+@override_flag("store-search-api-queries", active=True)
+@override_flag("store-search-queries", active=True)
+@override_settings(WAFFLE_CACHE_PREFIX="test_save_timed_out_search")
+class SaveTimedOutSearchTest(ESIndexTestCase, TestCase):
+    """Do we save whether Elasticsearch stopped a search at its time limit?"""
+
+    @classmethod
+    def setUpTestData(cls) -> None:
+        cls.rebuild_index("search.Docket")
+        super().setUpTestData()
+        cls.user = UserProfileWithParentsFactory().user
+
+    def test_timed_out_saving(self) -> None:
+        """Is timed_out set if any response of the search timed out?"""
+        msearch_execute = MultiSearch.execute
+        search_execute = Search.execute
+
+        def time_out_msearch(position: int | None):
+            """Flag one response of a multi-search as timed out."""
+
+            def execute(multi_search, *args, **kwargs):
+                responses = msearch_execute(multi_search, *args, **kwargs)
+                if position is not None:
+                    responses[position].timed_out = True
+                return responses
+
+            return mock.patch.object(MultiSearch, "execute", execute)
+
+        def time_out_search(timed_out: bool):
+            """Flag the response of a single search as timed out."""
+
+            def execute(search, *args, **kwargs):
+                response = search_execute(search, *args, **kwargs)
+                response.timed_out = timed_out
+                return response
+
+            return mock.patch.object(Search, "execute", execute)
+
+        website = reverse("show_results")
+        api_v3 = reverse("search-list", kwargs={"version": "v3"})
+        api_v4 = reverse("search-list", kwargs={"version": "v4"})
+        self.client.force_login(self.user)
+        for label, url, patcher, expected in (
+            ("website, in time", website, time_out_msearch(None), False),
+            ("website, results", website, time_out_msearch(0), True),
+            ("website, child count", website, time_out_msearch(-1), True),
+            ("v4, in time", api_v4, time_out_msearch(None), False),
+            ("v4, results", api_v4, time_out_msearch(0), True),
+            ("v4, child count", api_v4, time_out_msearch(-1), True),
+            ("v3, in time", api_v3, time_out_search(False), False),
+            ("v3, results", api_v3, time_out_search(True), True),
+        ):
+            with self.subTest(label), patcher:
+                SearchQuery.objects.all().delete()
+                r = self.client.get(url, {"type": "r", "q": "trump"})
+                self.assertEqual(r.status_code, HTTPStatus.OK)
+                search_query = SearchQuery.objects.get()
+                self.assertFalse(search_query.failed)
+                self.assertIs(search_query.timed_out, expected)
+
+    @override_settings(ELASTICSEARCH_MICRO_CACHE_ENABLED=True)
+    def test_timed_out_is_unknown_without_a_response(self) -> None:
+        """Is timed_out empty if the query failed or its results were cached?"""
+        url = reverse("show_results")
+        failed = {"type": "r", "q": "contains/sproximity token"}
+        # A new query each time, so that an earlier run can't have cached it.
+        cached = {"type": "r", "q": f"timeout{uuid4().hex}"}
+
+        self.client.get(url, failed)
+        search_query = SearchQuery.objects.last()
+        self.assertTrue(search_query.failed)
+        self.assertIsNone(search_query.timed_out)
+
+        self.client.get(url, cached)
+        self.assertIs(SearchQuery.objects.last().timed_out, False)
+        self.client.get(url, cached)
+        search_query = SearchQuery.objects.last()
+        self.assertTrue(search_query.hit_cache)
+        self.assertIsNone(search_query.timed_out)
 
 
 @override_flag("store-search-api-queries", active=True)

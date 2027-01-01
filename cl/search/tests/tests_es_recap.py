@@ -253,7 +253,7 @@ class RECAPSearchTest(RECAPSearchTestCase, ESIndexTestCase, TestCase):
     def _test_main_es_query(self, cd, parent_expected, field_name):
         search_query = DocketDocument.search()
         (s, child_docs_count_query, *_) = build_es_main_query(search_query, cd)
-        hits, _, _, total_query_results, child_total = fetch_es_results(
+        hits, _, _, total_query_results, child_total, _ = fetch_es_results(
             cd,
             s,
             child_docs_count_query,
@@ -9539,7 +9539,7 @@ class RECAPIndexingTest(
     def _test_main_es_query(self, cd, parent_expected, field_name):
         search_query = DocketDocument.search()
         (s, child_docs_count_query, *_) = build_es_main_query(search_query, cd)
-        hits, _, _, total_query_results, child_total = fetch_es_results(
+        hits, _, _, total_query_results, child_total, _ = fetch_es_results(
             cd,
             s,
             child_docs_count_query,
@@ -10608,6 +10608,7 @@ class RECAPIndexingTest(
                 False,
                 total_results,
                 1000,
+                False,
             ),
         ):
             r = self.client.get(
@@ -10628,6 +10629,7 @@ class RECAPIndexingTest(
                 False,
                 total_results,
                 1000,
+                False,
             ),
         ):
             r = self.client.get(
@@ -10648,6 +10650,7 @@ class RECAPIndexingTest(
                 False,
                 total_results,
                 1000,
+                False,
             ),
         ):
             r = self.client.get(

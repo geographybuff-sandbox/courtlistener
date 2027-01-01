@@ -2415,7 +2415,7 @@ def fetch_es_results(
     child_docs_count_query: Search | None,
     page: int = 1,
     rows_per_page: int = settings.SEARCH_PAGE_SIZE,
-) -> tuple[Response | list, int, bool, int | None, int | None]:
+) -> tuple[Response | list, int, bool, int | None, int | None, bool | None]:
     """Fetch elasticsearch results with pagination.
 
     Args:
@@ -2427,9 +2427,11 @@ def fetch_es_results(
         rows_per_page: Number of records wanted per page.
 
     Returns:
-        A five-tuple: The ES main response, the ES query time, whether
-        there was an error, the total number of hits for the main document, and
-        the total number of hits for the child document.
+        A six-tuple: The ES main response, the ES query time, whether
+        there was an error, the total number of hits for the main document,
+        the total number of hits for the child document, and whether ES
+        stopped any of the queries at its time limit (None if there was an
+        error).
     """
     child_total = None
     child_total_query = None
@@ -2497,6 +2499,7 @@ def fetch_es_results(
             )
 
         query_time = main_response.took
+        timed_out = any(response.timed_out for response in responses)
         search_type = clean_params.get("type", SEARCH_TYPES.OPINION)
         if (
             main_response.aggregations
@@ -2504,7 +2507,14 @@ def fetch_es_results(
         ):
             main_response = main_response.aggregations.groups.buckets
         error = False
-        return main_response, query_time, error, parent_total, child_total
+        return (
+            main_response,
+            query_time,
+            error,
+            parent_total,
+            child_total,
+            timed_out,
+        )
     except (TransportError, ConnectionError, RequestError) as e:
         logger.warning(
             "Error loading search page with request: %s", dict(clean_params)
@@ -2517,7 +2527,7 @@ def fetch_es_results(
             logger.warning("Failed to parse query: %s", e)
         else:
             logger.error("Multi-search API Error: %s", e)
-    return [], 0, error, None, None
+    return [], 0, error, None, None, None
 
 
 def build_has_child_filters(cd: CleanData) -> list[Query]:

@@ -183,6 +183,7 @@ class ESList:
             failed=results is None,
             query_time=results.took if results is not None else None,
             engine=SearchQuery.ELASTICSEARCH,
+            timed_out=results.timed_out if results is not None else None,
         )
 
         if results is None:
@@ -336,6 +337,7 @@ class CursorESList:
 
         error_to_raise = None
         duration = None
+        timed_out = None
         try:
             multi_search = MultiSearch()
             multi_search = multi_search.add(self.main_query)
@@ -353,6 +355,7 @@ class CursorESList:
             responses = multi_search.execute()
             duration = time.perf_counter() - start_time
             main_results = responses[0]
+            timed_out = any(response.timed_out for response in responses)
             if cardinality_query is not None:
                 cardinality_count_response = responses[1]
             if child_cardinality_query:
@@ -379,6 +382,7 @@ class CursorESList:
             failed=bool(error_to_raise),
             query_time=main_results.took if not error_to_raise else None,
             engine=SearchQuery.ELASTICSEARCH,
+            timed_out=timed_out,
         )
         if error_to_raise:
             raise error_to_raise()

@@ -4102,6 +4102,13 @@ class SearchQuery(models.Model):
     failed = models.BooleanField(
         help_text="True if there was an error executing the query."
     )
+    timed_out = models.BooleanField(
+        help_text="Whether Elasticsearch stopped any part of the search at "
+        "its time limit, so that the results or the counts may be partial. "
+        "Empty if that is unknown: the query failed, its results came from "
+        "the cache, or it was saved before this field existed.",
+        null=True,
+    )
     engine = models.SmallIntegerField(
         help_text="The engine that executed the search", choices=ENGINES
     )

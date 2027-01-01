@@ -694,8 +694,8 @@ class SearchQueryAdmin(CursorPaginatorAdmin):
     """Admin for logged search queries."""
 
     raw_id_fields = ("user",)
-    list_display = ("__str__", "engine", "source", "query_mode")
-    list_filter = ("engine", "source", "query_mode")
+    list_display = ("__str__", "engine", "source", "query_mode", "timed_out")
+    list_filter = ("engine", "source", "query_mode", "timed_out")
     search_fields = ("user__username",)
 
 
