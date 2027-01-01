@@ -1842,6 +1842,130 @@ class ReplicateRecapUploadsTest(TestCase):
             {PROCESSING_QUEUE_SOURCE.REPLICATION},
         )
 
+    def _add_entry(self, docket: Docket, document_number: int) -> None:
+        """Add the shared entry to a docket, without its attachments."""
+        entry = DocketEntryDataFactory(
+            pacer_doc_id="04505578697", document_number=document_number
+        )
+        async_to_sync(add_docket_entries)(docket, [entry])
+
+    def _add_entry_with_nested_attachments(self, docket: Docket) -> None:
+        """Add the shared entry to a docket as it appears in a docket report that lists the attachments."""
+        entry = DocketEntryDataFactory(
+            pacer_doc_id="04505578697",
+            document_number=1,
+            attachments=self.att_data_2["attachments"],
+        )
+        async_to_sync(add_docket_entries)(docket, [entry])
+
+    @staticmethod
+    def _get_attachments(docket: Docket) -> list[tuple[str, int, str]]:
+        """Return a docket's attachments as (document number, attachment number, PACER document ID)."""
+        return list(
+            RECAPDocument.objects.filter(
+                docket_entry__docket=docket,
+                document_type=RECAPDocument.ATTACHMENT,
+            )
+            .order_by("attachment_number")
+            .values_list(
+                "document_number", "attachment_number", "pacer_doc_id"
+            )
+        )
+
+    def test_replicate_attachments_nested_in_docket_report(self) -> None:
+        """Are attachments listed in a docket report merged into every subdocket that has the main document?"""
+        self._add_entry(self.d_1, document_number=1)
+        # The same document can have another number in another subdocket.
+        self._add_entry(self.d_3, document_number=7)
+
+        self._add_entry_with_nested_attachments(self.d_2)
+
+        for docket, document_number in (
+            (self.d_1, "1"),
+            (self.d_2, "1"),
+            (self.d_3, "7"),
+        ):
+            with self.subTest(pacer_case_id=docket.pacer_case_id):
+                self.assertEqual(
+                    self._get_attachments(docket),
+                    [
+                        (document_number, 1, "04505578698"),
+                        (document_number, 2, "04505578699"),
+                    ],
+                )
+
+        # Uploading the report again only merges into the uploaded docket.
+        with mock.patch(
+            "cl.recap.mergers.merge_attachment_page_data",
+            wraps=merge_attachment_page_data,
+        ) as mock_merge:
+            self._add_entry_with_nested_attachments(self.d_2)
+        self.assertEqual(
+            [call.args[1] for call in mock_merge.call_args_list],
+            [self.d_2.pacer_case_id],
+        )
+
+    def test_avoid_replicating_nested_attachments_in_appellate_courts(
+        self,
+    ) -> None:
+        """Are other appellate dockets that list the same document left alone?"""
+        self._add_entry(self.d_1_a, document_number=1)
+        self._add_entry_with_nested_attachments(self.d_2_a)
+        self.assertEqual(len(self._get_attachments(self.d_2_a)), 2)
+        self.assertEqual(self._get_attachments(self.d_1_a), [])
+
+    def test_nested_attachments_ignore_placeholder_ids(self) -> None:
+        """Is an unrelated case left alone if old rows of both cases have the same placeholder as their pacer_doc_id?"""
+        bankruptcy_court = CourtFactory(id="canb", jurisdiction="FB")
+        uploaded, unrelated = (
+            DocketFactory(
+                source=Docket.RECAP,
+                court=bankruptcy_court,
+                pacer_case_id=pacer_case_id,
+            )
+            for pacer_case_id in ("1", "2")
+        )
+        for docket in (uploaded, unrelated):
+            RECAPDocumentFactory(
+                docket_entry=DocketEntryFactory(docket=docket, entry_number=5),
+                document_number="5",
+                pacer_doc_id="1360",
+                document_type=RECAPDocument.PACER_DOCUMENT,
+            )
+
+        # The main document has no link, so the report doesn't give its ID.
+        entry = DocketEntryDataFactory(
+            pacer_doc_id="",
+            document_number=5,
+            attachments=self.att_data_2["attachments"],
+        )
+        async_to_sync(add_docket_entries)(uploaded, [entry])
+
+        self.assertEqual(len(self._get_attachments(uploaded)), 2)
+        self.assertEqual(self._get_attachments(unrelated), [])
+
+    def test_nested_attachments_survive_a_failing_subdocket(self) -> None:
+        """Does a subdocket that can't be merged leave the uploaded docket and the other subdockets unaffected?"""
+        self._add_entry(self.d_1, document_number=1)
+        self._add_entry(self.d_3, document_number=1)
+
+        async def fail_for_d_1(court, pacer_case_id, *args, **kwargs):
+            if pacer_case_id == self.d_1.pacer_case_id:
+                raise RECAPDocument.MultipleObjectsReturned
+            return await merge_attachment_page_data(
+                court, pacer_case_id, *args, **kwargs
+            )
+
+        with mock.patch(
+            "cl.recap.mergers.merge_attachment_page_data",
+            side_effect=fail_for_d_1,
+        ):
+            self._add_entry_with_nested_attachments(self.d_2)
+
+        self.assertEqual(self._get_attachments(self.d_1), [])
+        self.assertEqual(len(self._get_attachments(self.d_2)), 2)
+        self.assertEqual(len(self._get_attachments(self.d_3)), 2)
+
     def test_process_attachments_for_subdocket_pq_with_missing_main_rd(self):
         """Confirm that if the RD related to the initial PQ is missing, we can still process attachments for subdocket cases where the main RD matches."""
         # Add the docket entry only to d_1.

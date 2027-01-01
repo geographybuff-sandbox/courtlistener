@@ -91,6 +91,7 @@ from cl.recap.models import (
     PacerHtmlFiles,
     ProcessingQueue,
 )
+from cl.recap.utils import get_main_rds
 from cl.search.models import (
     BankruptcyInformation,
     Claim,
@@ -1219,6 +1220,77 @@ async def clean_duplicate_documents(
     return await keep_latest_rd_document(duplicate_rd_queryset)
 
 
+async def replicate_attachments_to_subdockets(
+    court: Court,
+    pacer_case_id: str | None,
+    pacer_doc_id: str,
+    attachment_dicts: list[_MergeAttachmentDict],
+) -> None:
+    """Merge attachments nested in a docket report into the other subdockets that list the same main document.
+
+    Only for district and bankruptcy courts. Subdockets that already have all
+    the attachments are left alone, so uploading the same report again is
+    cheap. A subdocket that can't be merged is logged and skipped, so it
+    doesn't stop the merge of the uploaded docket.
+
+    Args:
+        court: The court the docket report belongs to.
+        pacer_case_id: The PACER case ID of the docket that already got the
+            attachments.
+        pacer_doc_id: The PACER document ID of the main document.
+        attachment_dicts: A list of Juriscraper-parsed dicts for each
+            attachment.
+    """
+    attachment_doc_ids = {
+        attachment["pacer_doc_id"]
+        for attachment in attachment_dicts
+        if attachment.get("pacer_doc_id")
+    }
+    if not pacer_doc_id or not pacer_case_id or not attachment_doc_ids:
+        return
+
+    subdocket_main_rds = get_main_rds(court.pk, pacer_doc_id).exclude(
+        docket_entry__docket__pacer_case_id=pacer_case_id
+    )
+    async for main_rd in subdocket_main_rds:
+        subdocket_case_id = main_rd.docket_entry.docket.pacer_case_id
+        if not subdocket_case_id:
+            # Without it, the merger can't tell the subdockets apart.
+            continue
+
+        existing_doc_ids = {
+            doc_id
+            async for doc_id in RECAPDocument.objects.filter(
+                docket_entry_id=main_rd.docket_entry.pk,
+                pacer_doc_id__in=attachment_doc_ids,
+            ).values_list("pacer_doc_id", flat=True)
+        }
+        if existing_doc_ids == attachment_doc_ids:
+            continue
+
+        try:
+            await merge_attachment_page_data(
+                court,
+                subdocket_case_id,
+                pacer_doc_id,
+                None,
+                None,
+                attachment_dicts,
+                subdocket_replication=True,
+            )
+        except (
+            RECAPDocument.MultipleObjectsReturned,
+            RECAPDocument.DoesNotExist,
+        ):
+            logger.warning(
+                "Couldn't replicate the attachments of document %s to the "
+                "subdocket with PACER case ID %s in %s.",
+                pacer_doc_id,
+                subdocket_case_id,
+                court.pk,
+            )
+
+
 async def add_docket_entries(
     d: Docket,
     docket_entries: list[dict[str, Any]],
@@ -1553,6 +1625,15 @@ async def add_docket_entries(
                 d.docket_number_core,
                 rd.description,
             )
+            if not (is_scotus or appellate_court_id_exists):
+                # SCOTUS documents have no pacer_doc_id. For appellate courts,
+                # see #5008.
+                await replicate_attachments_to_subdockets(
+                    court,
+                    d.pacer_case_id,
+                    docket_entry["pacer_doc_id"],
+                    attachments,
+                )
 
     known_filing_dates = set(filter(None, known_filing_dates))
     if known_filing_dates:
