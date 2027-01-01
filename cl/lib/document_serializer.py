@@ -19,6 +19,23 @@ from cl.custom_filters.templatetags.extras import render_string_or_list
 from cl.lib.date_time import fixed_midnight_pt
 
 
+def parse_timestamp(value: str) -> datetime.datetime:
+    """Parse a timestamp string, such as the ones in Elasticsearch documents.
+
+    Any format that dateutil knows is accepted. ISO 8601 is much faster than
+    the others.
+
+    Raises:
+        dateutil.parser.ParserError: If the value isn't a date.
+    """
+    try:
+        return datetime.datetime.fromisoformat(value)
+    except ValueError:
+        # dateutil guesses the format, which takes hundreds of times longer,
+        # and a page of search results has dozens of timestamps.
+        return parser.parse(value)
+
+
 class TimeStampField(serializers.Field):
     """Handles a naive timestamp field."""
 
@@ -52,7 +69,7 @@ class TimeStampField(serializers.Field):
                 django_tz.localtime(value)
             )
         if isinstance(value, str):
-            parsed_datetime = parser.parse(value)
+            parsed_datetime = parse_timestamp(value)
             return serializers.DateTimeField(
                 default_timezone=self.timezone
             ).to_representation(parsed_datetime)
