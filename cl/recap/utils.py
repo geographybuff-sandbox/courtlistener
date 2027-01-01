@@ -1,6 +1,7 @@
 """Helpers for RECAP fetches, ACMS entries, subdocket documents, and bad redaction emails."""
 
 from typing import Any
+lazy from collections.abc import Sequence
 
 from django.conf import settings
 from django.core.files.base import ContentFile
@@ -100,8 +101,15 @@ def get_court_id_from_fetch_queue(fq: PacerFetchQueue | dict[str, Any]) -> str:
     return court_id
 
 
-def get_main_rds(court_id: str, pacer_doc_id: str) -> QuerySet[RECAPDocument]:
+def get_main_rds(
+    court_id: str, pacer_doc_id: str | None
+) -> QuerySet[RECAPDocument]:
     """Return the main RECAPDocument queryset for a given court and pacer_doc_id.
+
+    Dockets without a pacer_case_id are included. Callers that create a
+    ProcessingQueue for each docket have to leave them out, because it finds
+    its docket by that ID. ACMS documents never match: all the attachments of
+    an ACMS entry share one ID, so the ID alone doesn't identify a document.
 
     Args:
         court_id: The court ID to query.
@@ -110,6 +118,9 @@ def get_main_rds(court_id: str, pacer_doc_id: str) -> QuerySet[RECAPDocument]:
     Returns:
         The main RECAPDocument queryset.
     """
+    if RECAPDocument(pacer_doc_id=pacer_doc_id or "").is_acms_document():
+        return RECAPDocument.objects.none()
+
     return (
         RECAPDocument.objects.select_related("docket_entry__docket")
         .filter(
@@ -130,7 +141,7 @@ def find_subdocket_pdf_rds_from_data(
     user_id: int,
     court_id: str,
     pacer_doc_id: str,
-    pacer_case_ids: list[str],
+    pacer_case_ids: Sequence[str | None],
     pdf_bytes: bytes,
 ) -> list[int]:
     """Look for RECAP Documents that belong to subdockets and create ProcessingQueue instances to handle the PDF replication.
@@ -147,6 +158,7 @@ def find_subdocket_pdf_rds_from_data(
     """
     sub_docket_main_rds = list(
         get_main_rds(court_id, pacer_doc_id)
+        .filter(docket_entry__docket__pacer_case_id__isnull=False)
         .exclude(docket_entry__docket__pacer_case_id__in=pacer_case_ids)
         .exclude(is_available=True)
     )
@@ -156,7 +168,8 @@ def find_subdocket_pdf_rds_from_data(
             uploader_id=user_id,
             pacer_doc_id=main_rd.pacer_doc_id,
             pacer_case_id=main_rd.docket_entry.docket.pacer_case_id,
-            document_number=main_rd.document_number,
+            # Some appellate entries have no document number.
+            document_number=main_rd.document_number or None,
             attachment_number=main_rd.attachment_number,
             court_id=court_id,
             upload_type=UPLOAD_TYPE.PDF,
@@ -178,8 +191,9 @@ def find_subdocket_atts_rds_from_data(
     user_id: int,
     court_id: str,
     pacer_doc_id: str,
-    pacer_case_ids: list[str],
+    pacer_case_ids: Sequence[str | None],
     att_bytes: bytes,
+    upload_type: int = UPLOAD_TYPE.ATTACHMENT_PAGE,
 ) -> list[tuple[int, bool]]:
     """Look for RECAP Documents that belong to subdockets and create ProcessingQueue instances to handle the Attachment page replication.
 
@@ -189,6 +203,7 @@ def find_subdocket_atts_rds_from_data(
         pacer_doc_id: The PACER document ID to look for subdockets.
         pacer_case_ids: A list of PACER case IDs to exclude from the lookup.
         att_bytes: The attachment page bytes for the document to be replicated.
+        upload_type: The type of attachment page, district or appellate.
 
     Returns:
         A two-tuple containing a list of ProcessingQueue pks to process,
@@ -196,9 +211,9 @@ def find_subdocket_atts_rds_from_data(
     """
     # Logic to replicate the PDF sub-dockets matched by RECAPDocument
     sub_docket_main_rds = list(
-        get_main_rds(court_id, pacer_doc_id).exclude(
-            docket_entry__docket__pacer_case_id__in=pacer_case_ids
-        )
+        get_main_rds(court_id, pacer_doc_id)
+        .filter(docket_entry__docket__pacer_case_id__isnull=False)
+        .exclude(docket_entry__docket__pacer_case_id__in=pacer_case_ids)
     )
 
     # Create PQs related to RD that require replication.
@@ -208,7 +223,7 @@ def find_subdocket_atts_rds_from_data(
             pacer_doc_id=main_rd.pacer_doc_id,
             pacer_case_id=main_rd.docket_entry.docket.pacer_case_id,
             court_id=court_id,
-            upload_type=UPLOAD_TYPE.ATTACHMENT_PAGE,
+            upload_type=upload_type,
             filepath_local=ContentFile(att_bytes, name="attachment_page.html"),
             source=PROCESSING_QUEUE_SOURCE.REPLICATION,
         )
