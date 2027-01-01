@@ -520,6 +520,47 @@ class MakeObjectsContentEncodingTest(TestCase):
         self.assertEqual(opinion.local_path.size, len(content.encode("utf-8")))
 
 
+class OralArgumentAttorneysTest(TestCase):
+    """Are the attorneys that a court lists for an oral argument stored?"""
+
+    @classmethod
+    def setUpTestData(cls) -> None:
+        cls.court = CourtFactory(id="cadc", jurisdiction="F")
+
+    def test_attorneys_are_saved(self) -> None:
+        """Does a scraped oral argument keep the attorneys of its source?"""
+        attorneys = "Arguing: Brent Murphy (Court-Appointed), Saifuddin K. Kalolwala (AUSA)"
+        for label, extra, expected in (
+            ("source lists attorneys", {"attorneys": attorneys}, attorneys),
+            ("source does not list attorneys", {}, ""),
+        ):
+            with self.subTest(label):
+                content = label.encode()
+                item = {
+                    "case_dates": date(2026, 11, 20),
+                    "case_names": "Phillip Simon v. SSA",
+                    "download_urls": "https://example.com/25-5397.mp3",
+                    "blocked_statuses": False,
+                    "docket_numbers": "25-5397",
+                    **extra,
+                }
+                with mock.patch(
+                    "cl.scrapers.management.commands.cl_scrape_oral_arguments.get_extension",
+                    return_value=".mp3",
+                ):
+                    docket, audio_file = cl_scrape_oral_arguments.make_objects(
+                        item, self.court, sha1(content), content
+                    )
+                self.addCleanup(
+                    audio_file.local_path_original_file.delete, save=False
+                )
+                cl_scrape_oral_arguments.save_everything(
+                    items={"docket": docket, "audio_file": audio_file}
+                )
+                audio_file.refresh_from_db()
+                self.assertEqual(audio_file.attorneys, expected)
+
+
 class IngestionTest(TestCase):
     @classmethod
     def setUpTestData(cls) -> None:

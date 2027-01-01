@@ -104,6 +104,7 @@ def make_objects(
     audio_file = Audio(
         docket=docket,
         judges=item.get("judges", ""),
+        attorneys=item.get("attorneys", ""),
         source=item.get("cluster_source") or ClusterSources.COURT_WEBSITE,
         case_name=item["case_names"],
         case_name_short=case_name_short,

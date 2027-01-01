@@ -81,6 +81,10 @@ class Audio(AbstractDateTimeModel):
         blank=True,
         null=True,
     )
+    attorneys = models.TextField(
+        help_text="The attorneys that argued the case, as free text",
+        blank=True,
+    )
     sha1 = models.CharField(
         help_text="unique ID for the document, as generated via SHA1 of the "
         "binary file or text data",
