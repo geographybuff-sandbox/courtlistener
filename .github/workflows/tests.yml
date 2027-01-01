@@ -1,10 +1,9 @@
 name: docker build and test
 
 on:
-  pull_request:
   push:
     branches:
-      - main
+      - "ci/**"
 
 jobs:
   build:
