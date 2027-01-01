@@ -1258,6 +1258,38 @@ button[disabled]:active, button[disabled]:hover, button[disabled] {
   margin-left: 15px;
 }
 
+#modal-court-picker .circuit {
+  /* Keep each circuit's courts together in one column. */
+  break-inside: avoid;
+  padding-bottom: 10px;
+}
+
+#modal-court-picker .circuit-label {
+  font-weight: bold;
+  margin: 0;
+}
+
+#modal-court-picker .circuit-checkbox {
+  margin: 0 3px 0 0;
+  position: relative;
+  top: 3px;
+}
+
+#modal-court-picker .circuit .checkbox {
+  margin-left: 15px;
+}
+
+#modal-court-picker .court-columns {
+  margin: 10px 0;
+}
+
+@media (min-width: 768px) {
+  #modal-court-picker .court-columns {
+    column-count: 4;
+    column-gap: 30px;
+  }
+}
+
 #court-filter {
   float: left;
   width: 218px;
