@@ -3853,6 +3853,76 @@ class RecapEmailContentReplication(TestCase):
             "OK",
         ),
     )
+    async def test_nda_subdocket_replication(
+        self,
+        mock_download_pdf,
+        mock_cookie,
+        mock_docket_entry_sealed,
+        mock_pacer_court_accessible,
+        mock_cookies,
+        mock_bucket_open,
+        mock_enqueue_alert,
+    ):
+        """Is the PDF from an appellate notification copied to a subdocket that the notification doesn't mention?"""
+        court_ca4 = await sync_to_async(CourtFactory)(
+            id="ca4", jurisdiction="F"
+        )
+        rd = await sync_to_async(RECAPDocumentFactory)(
+            docket_entry=await sync_to_async(DocketEntryFactory)(
+                docket=await sync_to_async(DocketFactory)(
+                    court=court_ca4,
+                    docket_number="25-1020",
+                    pacer_case_id="1309089",
+                ),
+                entry_number=18,
+            ),
+            pacer_doc_id="004010136219",
+            document_number="18",
+            document_type=RECAPDocument.PACER_DOCUMENT,
+        )
+        email_data = RECAPEmailNotificationDataFactory(
+            contains_attachments=False,
+            appellate=True,
+            acms=False,
+            dockets=[
+                RECAPEmailDocketDataFactory(
+                    docket_entries=[
+                        RECAPEmailDocketEntryDataFactory(
+                            pacer_doc_id="004010136219",
+                            document_number="26",
+                            pacer_case_id="1309088",
+                        )
+                    ],
+                )
+            ],
+        )
+        with mock.patch(
+            "cl.recap.tasks.open_and_validate_email_notification",
+            side_effect=lambda x, y: (email_data, "HTML"),
+        ):
+            await self.async_client.post(
+                self.path,
+                {**self.data_multi_canb, "court": court_ca4.pk},
+                format="json",
+            )
+
+        self.assertEqual(await RECAPDocument.objects.acount(), 2)
+        await rd.arefresh_from_db()
+        self.assertTrue(rd.is_available)
+        self.assertTrue(rd.filepath_local)
+        self.assertEqual(rd.document_number, "18")
+
+    @mock.patch(
+        "cl.recap.tasks.get_pacer_cookie_from_cache",
+        side_effect=lambda x: True,
+    )
+    @mock.patch(
+        "cl.recap.tasks.download_pdf_by_magic_number",
+        return_value=(
+            httpx.Response(200, content=b"Hello World"),
+            "OK",
+        ),
+    )
     @mock.patch(
         "cl.recap.tasks.httpx.AsyncClient.get",
         return_value=httpx.Response(200, content=b"Att content."),
