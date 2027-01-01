@@ -68,6 +68,7 @@ from cl.lib.decorators import (
     document_model,
     tiered_cache,
 )
+from cl.lib.document_serializer import TimeStampField
 from cl.lib.elasticsearch_utils import append_query_conjunctions
 from cl.lib.file_validation import (
     PDF_HEADER_SEARCH_BYTES,
@@ -4459,3 +4460,43 @@ class TestReadIdsFile(SimpleTestCase):
         for name, path in test_cases.items():
             with self.subTest(name), self.assertRaises(CommandError):
                 read_ids_file(path)
+
+
+class TimeStampFieldTest(SimpleTestCase):
+    """Test the field that renders the timestamps of search results."""
+
+    def test_timestamp_strings(self) -> None:
+        """Are the timestamps in Elasticsearch documents rendered properly?
+
+        Rows imported from other sources can lack microseconds (#4156).
+        """
+        field = TimeStampField(default_timezone=datetime.UTC)
+        for value, expected in (
+            (
+                "2024-06-29T00:22:12.123456+00:00",
+                "2024-06-29T00:22:12.123456Z",
+            ),
+            ("2010-04-28T16:01:19+00:00", "2010-04-28T16:01:19Z"),
+            ("2024-06-29T00:22:12.123456", "2024-06-29T00:22:12.123456Z"),
+            ("2024-06-29T00:22:12.123Z", "2024-06-29T00:22:12.123000Z"),
+            (
+                "2024-06-28T17:22:12.123456-07:00",
+                "2024-06-29T00:22:12.123456Z",
+            ),
+        ):
+            with (
+                self.subTest(value=value),
+                mock.patch(
+                    "cl.lib.document_serializer.parser.parse",
+                    side_effect=AssertionError("used the slow parser"),
+                ),
+            ):
+                self.assertEqual(field.to_representation(value), expected)
+
+    def test_other_date_strings(self) -> None:
+        """Are strings that aren't ISO 8601 still parsed?"""
+        field = TimeStampField(default_timezone=datetime.UTC)
+        self.assertEqual(
+            field.to_representation("June 29, 2024 00:22:12 UTC"),
+            "2024-06-29T00:22:12Z",
+        )
