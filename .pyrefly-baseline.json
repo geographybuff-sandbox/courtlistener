@@ -1766,20 +1766,6 @@
       "severity": "error"
     },
     {
-      "column": 49,
-      "path": "cl/recap/tasks.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `list[str | None]` is not assignable to parameter `pacer_case_ids` with type `list[str]` in function `cl.recap.utils.find_subdocket_pdf_rds_from_data`",
-      "severity": "error"
-    },
-    {
-      "column": 66,
-      "path": "cl/recap/tasks.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `bytes | None` is not assignable to parameter `pdf_bytes` with type `bytes` in function `cl.recap.utils.find_subdocket_pdf_rds_from_data`",
-      "severity": "error"
-    },
-    {
       "column": 16,
       "path": "cl/recap/tasks.py",
       "name": "missing-attribute",
@@ -1833,13 +1819,6 @@
       "path": "cl/recap/tasks.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `list[AppellateAttachmentPageDataAttachment] | list[AttachmentPageDataAttachment] | Unknown` is not assignable to parameter `attachment_dicts` with type `list[_MergeAttachmentDict]`",
-      "severity": "error"
-    },
-    {
-      "column": 45,
-      "path": "cl/recap/tasks.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `list[str | None]` is not assignable to parameter `pacer_case_ids` with type `list[str]` in function `cl.recap.utils.find_subdocket_atts_rds_from_data`",
       "severity": "error"
     },
     {

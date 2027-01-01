@@ -151,6 +151,7 @@ from cl.recap.tasks import (
 )
 from cl.recap.utils import (
     get_court_id_from_fetch_queue,
+    get_main_rds,
     send_bad_redaction_email,
 )
 from cl.recap_rss.tasks import merge_rss_feed_contents
@@ -2510,14 +2511,14 @@ class ReplicateRecapUploadsTest(TestCase):
             "OK",
         ),
     )
-    def test_avoid_appellate_replication_for_subdocket_attachment_page_and_pdf_fq(
+    def test_replicate_appellate_attachment_page_and_pdf_from_fq(
         self,
         mock_download_pacer_pdf_by_rd,
         mock_get_pacer_cookie_from_cache,
         mock_is_pacer_court_accessible,
         mock_get_att_report_by_rd,
     ):
-        """Attachment page replication is currently not supported for appellate subdockets."""
+        """Are an appellate attachment page and PDF bought for one docket copied to its subdockets?"""
         # Add the docket entry to every case.
         async_to_sync(add_docket_entries)(
             self.d_1_a, self.de_data_2["docket_entries"]
@@ -2548,11 +2549,11 @@ class ReplicateRecapUploadsTest(TestCase):
         ):
             do_pacer_fetch(fq)
 
-        # After adding attachments, it should exist 3 RD in main_d_2_rd and 1 RD
-        # in the other cases.
+        # The main RD becomes attachment 1 in appellate courts, so each docket
+        # should have the same RDs after merging the attachment page.
         self.assertEqual(
             d_1_recap_document.count(),
-            1,
+            3,
             msg=f"Didn't get the expected number of RDs for the docket with PACER case ID {self.d_2.pacer_case_id}.",
         )
         self.assertEqual(
@@ -2576,21 +2577,34 @@ class ReplicateRecapUploadsTest(TestCase):
             msg=f"Didn't get the expected number of RDs Attachments for the docket with PACER case ID {self.d_2.pacer_case_id}.",
         )
 
-        # No additional PQs created.
+        # One PQ for the subdocket.
         pqs_created = ProcessingQueue.objects.all()
-        self.assertEqual(pqs_created.count(), 0)
+        self.assertEqual(
+            [
+                (pq.pacer_case_id, pq.upload_type, pq.status)
+                for pq in pqs_created
+            ],
+            [
+                (
+                    self.d_1_a.pacer_case_id,
+                    UPLOAD_TYPE.APPELLATE_ATTACHMENT_PAGE,
+                    PROCESSING_STATUS.SUCCESSFUL,
+                )
+            ],
+        )
 
-        # 1 PacerHtmlFiles should have been created for the FQ request.
+        # 2 PacerHtmlFiles should have been created, one for each case.
         att_html_created = PacerHtmlFiles.objects.all()
-        self.assertEqual(att_html_created.count(), 1)
+        self.assertEqual(att_html_created.count(), 2)
 
-        # Avoid appellate PDF replication to subdockets.
+        # Now buy the PDF.
         pdf_fq = PacerFetchQueue.objects.create(
             user=User.objects.get(username="recap"),
             request_type=REQUEST_TYPE.PDF,
             recap_document_id=main_d_2_rd.pk,
         )
-        do_pacer_fetch(pdf_fq)
+        with self.captureOnCommitCallbacks(execute=True):
+            do_pacer_fetch(pdf_fq)
         main_d_1_rd.refresh_from_db()
         main_d_2_rd.refresh_from_db()
 
@@ -2598,13 +2612,145 @@ class ReplicateRecapUploadsTest(TestCase):
             main_d_2_rd.is_available,
             msg="is_available value doesn't match",
         )
-        self.assertFalse(
+        self.assertTrue(
             main_d_1_rd.is_available,
             msg="is_available value doesn't match",
         )
-        # No additional PQs created.
         self.assertEqual(
-            pqs_created.count(), 0, msg="Wrong number of PQs created."
+            ProcessingQueue.objects.count(),
+            2,
+            msg="Wrong number of PQs created.",
+        )
+
+    @mock.patch("cl.recap.tasks.extract_pdf_document_base")
+    def test_replicate_appellate_uploads(self, mock_extract):
+        """Are an appellate PDF and attachment page uploaded for one docket copied to its subdockets?"""
+        dockets = [self.d_1_a, self.d_2_a, self.d_3_a]
+        for d in dockets:
+            async_to_sync(add_docket_entries)(
+                d, self.de_data_2["docket_entries"]
+            )
+
+        pdf_pq = ProcessingQueue.objects.create(
+            court=self.court_appellate,
+            uploader=self.user,
+            pacer_case_id=self.d_2_a.pacer_case_id,
+            pacer_doc_id="04505578697",
+            document_number=1,
+            upload_type=UPLOAD_TYPE.PDF,
+            filepath_local=self.f,
+        )
+        async_to_sync(process_recap_upload)(pdf_pq)
+        for d in dockets:
+            with self.subTest("PDF", pacer_case_id=d.pacer_case_id):
+                rd = RECAPDocument.objects.get(docket_entry__docket=d)
+                self.assertTrue(rd.is_available)
+                self.assertTrue(rd.filepath_local)
+                self.assertEqual(rd.document_number, "1")
+
+        att_pq = ProcessingQueue.objects.create(
+            court=self.court_appellate,
+            uploader=self.user,
+            pacer_case_id=self.d_2_a.pacer_case_id,
+            upload_type=UPLOAD_TYPE.APPELLATE_ATTACHMENT_PAGE,
+            filepath_local=self.f,
+        )
+        with mock.patch(
+            "cl.recap.tasks.get_data_from_appellate_att_report",
+            side_effect=lambda x, y: self.att_data_2,
+        ):
+            async_to_sync(process_recap_upload)(att_pq)
+        for d in dockets:
+            with self.subTest("Attachments", pacer_case_id=d.pacer_case_id):
+                self.assertEqual(
+                    set(
+                        RECAPDocument.objects.filter(
+                            docket_entry__docket=d,
+                            document_type=RECAPDocument.ATTACHMENT,
+                        ).values_list("pacer_doc_id", flat=True)
+                    ),
+                    {"04505578698", "04505578699"},
+                )
+
+        # Two uploads, each copied to the two other dockets.
+        pqs = ProcessingQueue.objects.all()
+        self.assertEqual(pqs.count(), 6)
+        self.assertEqual(
+            {pq.status for pq in pqs}, {PROCESSING_STATUS.SUCCESSFUL}
+        )
+
+    @mock.patch(
+        "cl.recap.tasks.is_pacer_court_accessible",
+        side_effect=lambda a: True,
+    )
+    @mock.patch(
+        "cl.recap.tasks.download_pacer_pdf_by_rd",
+        side_effect=lambda z, x, c, v, b, de_seq_num: (
+            MockResponse(
+                200,
+                b"pdf content",
+            ),
+            "OK",
+        ),
+    )
+    @mock.patch(
+        "cl.recap.tasks.get_pacer_cookie_from_cache",
+    )
+    @mock.patch("cl.scrapers.tasks.extract_pdf_document_base")
+    def test_appellate_pdf_replication_with_missing_metadata(
+        self,
+        mock_extract,
+        mock_get_pacer_cookie_from_cache,
+        mock_download_pacer_pdf_by_rd,
+        mock_court_accessible,
+    ):
+        """Does a purchase survive subdockets that lack a document number or a pacer_case_id? Both can be missing in appellate courts."""
+        d_no_case_id = DocketFactory(
+            source=Docket.RECAP,
+            docket_number="23-4569",
+            court=self.court_appellate,
+            pacer_case_id=None,
+        )
+        for d in (self.d_1_a, self.d_2_a, d_no_case_id):
+            async_to_sync(add_docket_entries)(
+                d, self.de_data_2["docket_entries"]
+            )
+        RECAPDocument.objects.filter(docket_entry__docket=self.d_2_a).update(
+            document_number=""
+        )
+
+        fq = PacerFetchQueue.objects.create(
+            user=User.objects.get(username="recap"),
+            request_type=REQUEST_TYPE.PDF,
+            recap_document=RECAPDocument.objects.get(
+                docket_entry__docket=self.d_1_a
+            ),
+        )
+        with self.captureOnCommitCallbacks(execute=True):
+            do_pacer_fetch(fq)
+
+        fq.refresh_from_db()
+        self.assertEqual(fq.status, PROCESSING_STATUS.SUCCESSFUL)
+        self.assertEqual(
+            list(
+                RECAPDocument.objects.order_by("pk").values_list(
+                    "is_available", "document_number"
+                )
+            ),
+            [(True, "1"), (True, ""), (False, "1")],
+        )
+
+    def test_avoid_acms_replication(self):
+        """ACMS attachments share one pacer_doc_id, so matching by it could put a PDF on the wrong attachment."""
+        acms_id = "9e6e3c2f-3b5d-ee11-be6e-001dd804e2e9"
+        for d in (self.d_1_a, self.d_2_a):
+            RECAPDocumentFactory(
+                docket_entry=DocketEntryFactory(docket=d, entry_number=1),
+                pacer_doc_id=acms_id,
+                document_number="1",
+            )
+        self.assertFalse(
+            get_main_rds(self.court_appellate.pk, acms_id).exists()
         )
 
     @mock.patch(

@@ -12,6 +12,7 @@ from http import HTTPStatus
 from multiprocessing import process
 from typing import Any, Never, TypedDict, Unpack, overload
 from zipfile import ZipFile
+lazy from collections.abc import Callable
 lazy from datetime import datetime
 
 import httpx
@@ -56,6 +57,9 @@ from redis import ConnectionError as RedisConnectionError
 lazy from celery import Task
 lazy from django.contrib.auth.models import User
 lazy from django.db.models.fields.files import FieldFile
+lazy from juriscraper.pacer.appellate_attachment_page import (
+    AppellateAttachmentPageData,
+)
 lazy from juriscraper.pacer.attachment_page import AttachmentPageData
 lazy from juriscraper.pacer.email import NotificationEmailData
 lazy from storages.backends.s3 import S3Storage
@@ -214,7 +218,9 @@ async def process_recap_upload(pq: ProcessingQueue) -> None:
     elif pq.upload_type == UPLOAD_TYPE.APPELLATE_DOCKET:
         await process_recap_appellate_docket(pq.pk)
     elif pq.upload_type == UPLOAD_TYPE.APPELLATE_ATTACHMENT_PAGE:
-        await process_recap_appellate_attachment(pq.pk)
+        sub_docket_att_page_pks = await find_subdocket_att_page_rds(pq.pk)
+        for pq_pk, _ in sub_docket_att_page_pks:
+            await process_recap_appellate_attachment(pq_pk)
     elif pq.upload_type == UPLOAD_TYPE.CLAIMS_REGISTER:
         await process_recap_claims_register(pq.pk)
     elif pq.upload_type == UPLOAD_TYPE.DOCUMENT_ZIP:
@@ -843,15 +849,18 @@ async def process_recap_docket(pk):
     }
 
 
-async def get_att_data_from_pq(
-    pq: ProcessingQueue,
-) -> tuple[
-    ProcessingQueue, AttachmentPageData | dict[Never, Never], str | None
-]:
+async def get_att_data_from_pq[
+    AttData: AttachmentPageData
+    | AppellateAttachmentPageData
+    | dict[Never, Never]
+](
+    pq: ProcessingQueue, parser: Callable[[str, str], AttData]
+) -> tuple[ProcessingQueue, AttData | dict[Never, Never], str | None]:
     """Extract attachment data from a ProcessingQueue object.
 
     Args:
         pq: The ProcessingQueue object.
+        parser: The function that parses the page, district or appellate.
 
     Returns:
         A tuple containing the updated pq, att_data, and text.
@@ -864,7 +873,7 @@ async def get_att_data_from_pq(
         await mark_pq_status(pq, msg, PROCESSING_STATUS.FAILED)
         return pq, {}, None
 
-    att_data = get_data_from_att_report(text, pq.court_id)
+    att_data = parser(text, pq.court_id)
     if not att_data:
         msg = "Not a valid attachment page upload."
         await mark_pq_status(pq, msg, PROCESSING_STATUS.INVALID_CONTENT)
@@ -890,7 +899,12 @@ async def find_subdocket_att_page_rds(
         and a boolean indicating whether the PQ belongs to subdocket replication.
     """
     pq = await ProcessingQueue.objects.aget(pk=pk)
-    pq, att_data, text = await get_att_data_from_pq(pq)
+    pq, att_data, text = await get_att_data_from_pq(
+        pq,
+        get_data_from_appellate_att_report
+        if pq.upload_type == UPLOAD_TYPE.APPELLATE_ATTACHMENT_PAGE
+        else get_data_from_att_report,
+    )
     if not att_data:
         # Bad attachment page.
         return []
@@ -917,7 +931,7 @@ async def find_subdocket_att_page_rds(
                 pacer_doc_id=pacer_doc_id,
                 pacer_case_id=main_pacer_case_id,
                 court_id=pq.court_id,
-                upload_type=UPLOAD_TYPE.ATTACHMENT_PAGE,
+                upload_type=pq.upload_type,
                 filepath_local=ContentFile(
                     original_file_content, name=original_file_name
                 ),
@@ -953,11 +967,6 @@ async def find_subdocket_pdf_rds(
     )
 
     subdocket_replication = False
-    if await is_appellate_court(pq.court_id):
-        # Abort the process for appellate documents. Subdockets cannot be found
-        # in appellate cases.
-        return [(pq.pk, subdocket_replication)]
-
     if pq.pacer_case_id:
         # If pq already has a pacer_case_id, exclude it from the queryset.
         main_rds_qs = main_rds_qs.exclude(
@@ -1039,7 +1048,9 @@ async def process_recap_attachment(
     await mark_pq_status(pq, "", PROCESSING_STATUS.IN_PROGRESS)
     logger.info("Processing RECAP item (debug is: %s): %s", pq.debug, pq)
 
-    pq, att_data, text = await get_att_data_from_pq(pq)
+    pq, att_data, text = await get_att_data_from_pq(
+        pq, get_data_from_att_report
+    )
     if not att_data:
         # Bad attachment page.
         return pq.status, pq.error_message, []
@@ -2193,7 +2204,7 @@ def fetch_pacer_doc_by_rd_base(
 
     # Logic to replicate the PDF sub-dockets matched by RECAPDocument
     subdocket_pqs_to_replicate = []
-    if not async_to_sync(is_appellate_court)(court_id):
+    if pdf_bytes:
         subdocket_pqs_to_replicate = find_subdocket_pdf_rds_from_data(
             fq.user_id, court_id, pacer_doc_id, [pacer_case_id], pdf_bytes
         )
@@ -2452,13 +2463,17 @@ def fetch_attachment_page(self: Task, fq_pk: int) -> list[tuple[int, bool]]:
     async_to_sync(mark_fq_status)(fq, msg, PROCESSING_STATUS.SUCCESSFUL)
 
     # Logic to replicate the attachment page to sub-dockets matched by RECAPDocument
-    if async_to_sync(is_appellate_court)(court_id):
-        # Subdocket replication for appellate courts is currently not supported.
-        self.request.chain = None
-        return []
-
     subdocket_pqs_to_replicate = find_subdocket_atts_rds_from_data(
-        fq.user_id, court_id, pacer_doc_id, [pacer_case_id], text.encode()
+        fq.user_id,
+        court_id,
+        pacer_doc_id,
+        [pacer_case_id],
+        text.encode(),
+        upload_type=(
+            UPLOAD_TYPE.APPELLATE_ATTACHMENT_PAGE
+            if is_appellate
+            else UPLOAD_TYPE.ATTACHMENT_PAGE
+        ),
     )
     if not subdocket_pqs_to_replicate:
         self.request.chain = None
@@ -2487,6 +2502,12 @@ def replicate_fq_att_page_to_subdocket_rds(
         # TODO: Remove backward compatibility logic once this is deployed.
         if isinstance(pq_pk, tuple):
             pq, subdocket_replication = pq_pk
+            upload_type = ProcessingQueue.objects.values_list(
+                "upload_type", flat=True
+            ).get(pk=pq)
+            if upload_type == UPLOAD_TYPE.APPELLATE_ATTACHMENT_PAGE:
+                async_to_sync(process_recap_appellate_attachment)(pq)
+                continue
             async_to_sync(process_recap_attachment)(
                 pq, subdocket_replication=subdocket_replication
             )
@@ -2508,7 +2529,7 @@ def replicate_fq_pdf_to_subdocket_rds(
         pq_ids_to_process: A list of PQ IDs that require replication to sub-dockets.
     """
     for pq_pk in pq_ids_to_process:
-        async_to_sync(process_recap_pdf)(pq_pk)
+        async_to_sync(process_recap_pdf)(pq_pk, subdocket_replication=True)
 
 
 def get_fq_docket_kwargs(fq: PacerFetchQueue) -> DocketReportQueryParams:
@@ -3875,12 +3896,7 @@ def process_recap_email(
         else None
     )
     content_to_replicate = any(main_rds_available + [valid_att_data])
-    if (
-        pacer_doc_id
-        and content_to_replicate
-        and got_content_updated
-        and not async_to_sync(is_appellate_court)(court_id)
-    ):
+    if pacer_doc_id and content_to_replicate and got_content_updated:
         replicate_recap_email_to_subdockets(
             user_pk,
             court_id,
